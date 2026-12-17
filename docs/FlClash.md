@@ -1,6 +1,6 @@
 ## 推荐的 FlClash 设置
 
-以下说明按 Windows FlClash v0.9.3 核对（2026-11-04），适用于当前 3x-ui VLESS + REALITY 内联节点订阅；含 `proxy-providers` 的订阅也可使用该脚本。
+适用于 Windows FlClash v0.9.6（Concord）和 3x-ui VLESS + REALITY 内联节点。使用 Provider 前请检查下方兼容性说明。
 
 ### 导入脚本
 
@@ -16,13 +16,13 @@ https://cdn.jsdelivr.net/gh/rcho19/clash_config@main/override/flclash-override.j
 
 ### 客户端设置
 
-FlClash 会在脚本执行后再次写入一部分基础配置。v0.9.3 的进阶配置支持按需“添加配置”：添加字段表示启用该字段的覆写，未添加的字段通常沿用订阅或脚本结果；TUN 的自动路由、接口检测和默认 DNS 劫持等仍由客户端写入。建议按以下方式设置：
+FlClash 会在脚本执行后写入部分基础配置。全局和订阅级覆写都可能影响最终结果，请按以下建议核对生成的配置。
 
 1. 模式：`rule`。
 2. IPv6：关闭。
 3. 允许局域网：关闭；确实需要向局域网共享代理端口时再开启。
 4. TUN：开启。
-5. TUN 协议栈：当前已验证的 `mixed` 可继续使用；遇到兼容问题时再临时切换其他协议栈排查，无需仅因升级更换。
+5. Concord 使用内置 TUN 协议栈，忽略 `tun.stack`，无需选择 mixed、system 或 gVisor。
 6. 网络 → 虚拟网卡 → DNS 劫持：无需专门添加，客户端默认写入 `dns-hijack: [any:53]`。若已添加，确认列表包含 `any:53` 即可保留；实际保存为空列表 `[]` 会覆盖默认值，不应把“添加后清空”当成启用劫持。
 7. 网络 → 虚拟网卡 → 路由地址、排除路由地址：当前方案无需添加。客户端写入 `auto-route: true` 和 `auto-detect-interface: true`；排除路由地址未设置或为空列表时，没有额外指定绕过 TUN 的网段。确有绕过需求时再填写 CIDR；不要为了普通局域网访问直接添加整段私网地址，当前脚本已有私网直连规则。“绕过私有网络”保持关闭。
 8. 进阶配置 → DNS：不添加覆写字段，让脚本管理 DNS。新版不再按旧说明寻找“覆写 DNS：关闭”总开关；全局和订阅级已选择的 DNS 字段会覆盖脚本对应结果，升级后应检查是否保留了旧选择。
@@ -33,20 +33,18 @@ FlClash 会在脚本执行后再次写入一部分基础配置。v0.9.3 的进�
 
 脚本已设置 `strict-route: true`，无需额外添加“严格路由”覆写；若已添加，保持开启。添加列表字段后应检查实际条目，不能仅凭界面是否显示内容判断它是空列表还是采用了默认值。删除某个覆写项表示恢复该字段的默认或继承行为，与保留覆写项并清空列表不同。
 
-DNS 策略同样是重点域名防泄漏：AI、Google、Microsoft 等境外域名经 `PROXY` 解析；CN、私网、连通性和 NTP 使用直连 DoH 以保证可用性。若要求所有公共域名的 DNS 都从 VPS 出口发出，需要另行采用全量代理 DNS 策略，并接受国内 CDN/局域网解析兼容性下降。
+### 分流顺序和酷狗排查
+
+1. 先拦截广告和常见 STUN/TURN UDP 端口。自定义直连和代理域名、重点境外服务按脚本中的显式规则处理。自定义直连会优先于预置代理域名，严格分流时请保持该列表为空。
+2. 私网、酷狗、大陆游戏下载和中国大陆域名直连。微软国内下载、搜索子域可能同时命中微软和大陆分类，大陆分类优先。境外服务及 `geolocation-!cn` 走代理。连通性检查、NTP 和群晖域名也按目的地分类。
+3. 未分类域名允许通过代理 DoH 解析后再匹配 `GEOIP,CN,DIRECT`。大陆 IP 直连，其余走 `MATCH,PROXY`。未知国内域名的首次 DNS 可能经过代理，不能据此判断业务连接也走了代理。已知国内域名和代理服务器地址使用直连 DoH。脚本重建 DNS 策略，关闭 `append-system`。
+4. 分类按域名优先、IP 兜底执行。共享 CDN、域名库误标、解析结果变化均可能影响判断。跨境服务的域名分类不保证与实际服务器机房所在地一致。
+
+酷狗使用 `GEOSITE,kugou,DIRECT` 和对应 DNS 策略，保留 Fake-IP 映射。播放时在 FlClash 请求页按酷狗进程筛选，检查**新连接**的目标、命中规则与出口。主站、`kgimg.com`、`kugouaudio.com` 应直连，广告可被拒绝。境外第三方服务应走代理。若出现 `MATCH`，检查该域名或目标 IP 的归属和资源更新时间。不要为整个进程添加直连规则。
 
 ### Geo 资源
 
-脚本保留 `geodata-mode: true`，使用 `geoip.dat`；分流规则和 DNS 策略还依赖 `geosite.dat`。
-
-GeoData 下载地址由 FlClash“资源”页面最终决定。默认 MetaCubeX 来源正常时可以保持默认；更新失败时可在对应资源的“编辑”菜单中使用以下地址，再执行“同步”：
-
-```text
-geoip: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat
-geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat
-```
-
-同步后等待更新状态结束，确认提示“已更新”或“已是最新版本”。Geo 更新不会替代节点订阅更新，也不会改写 VLESS/REALITY 连接参数。
+在资源页更新 GeoIP（MMDB 格式，本机为 `geoip.metadb`）和 `geosite.dat`。Concord 忽略 `geodata-mode` 与 `geox-url.geoip`。域名库需包含 `kugou`、`cn`、`geolocation-!cn` 等分类。资源缺失时先同步再应用脚本。
 
 ### 出口选择
 
@@ -57,8 +55,8 @@ geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geos
 - `AI`、`MEDIA` 不再作为策略组保留；AI、Google、YouTube、Netflix、Spotify 等域名覆盖仍直接指向统一代理出口。
 - 若节点或 provider 已占用 `PROXY` 这个名称，脚本会使用 `FLCLASH-PROXY`，避免名称冲突。
 - 对未显式设置指纹的 VMess/VLESS TLS、Trojan 和 AnyTLS 内联节点，脚本会补充节点级 `client-fingerprint: chrome`；订阅已有值保持不变。VLESS 的 `flow`、`servername`、`reality-opts` 等连接参数保持订阅原值。
-- v0.8.99 对应内核已移除 `global-client-fingerprint`，脚本会清理该字段。Provider 使用 `override.override-expr` 在节点展开时仅给缺少指纹的 TLS 节点补默认值；Provider 既有覆写保留并先执行。这项兼容逻辑要求内核支持 `override-expr`。
-- 订阅原有的安全非 `MATCH` 规则会被保留，包括 `RULE-SET`、`REJECT`、`PROCESS-NAME` 等；脚本自己的 AI、连通性和 STUN 安全规则优先。可能绕过 TUN 的 `NETWORK,UDP,DIRECT`、STUN/TURN 直连规则不会继承，最终 `MATCH` 统一指向实际代理出口。
+- 脚本清理 `global-client-fingerprint`，不再注入 Provider 的 `override.override-expr`，并清理旧版脚本自己生成的那条表达式。Concord 会停用仍带有其他表达式的 Provider。请先将订阅方的变换迁移到节点生成端，避免丢失安全设置。
+- `PROXY` 清除显式直连、嵌套组和空组回退。请使用可信的真实代理节点和 Provider。订阅的路由规则仅继承非兜底拒绝规则，其他出口指令（包括进程和规则集直连）均不继承。没有实际节点或 Provider 的策略组不能用作出口。
 
 ### 验证清单
 
@@ -69,14 +67,12 @@ geosite: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geos
 3. `dns.listen` 为 `127.0.0.1:1053`，不是 `0.0.0.0:1053`。
 4. TUN 中 `enable`、`auto-route`、`strict-route` 和 `auto-detect-interface` 为 `true`，`dns-hijack` 包含 `any:53`；当前方案的 `route-exclude-address` 应未设置或为空列表。
 5. 单节点时，`PROXY` 显示唯一节点，`GLOBAL` 显示 `PROXY`；策略组列表中没有 `AI`、`MEDIA`。
-6. 规则最后一条是 `MATCH,PROXY`（名称冲突时为自动生成的组名），并且原订阅的 `RULE-SET` 等非 `MATCH` 规则仍存在。
-7. `geodata-mode` 为 `true`，`geo-auto-update` 为 `true`，`geo-update-interval` 为 `24`。后两项核对的是客户端最终配置，脚本输出本身不负责设置。
+6. 最后两条为 `GEOIP,CN,DIRECT` 和 `MATCH,PROXY`（名称冲突时使用实际组名）。检查代理组内无直连选项。
+7. 客户端最终配置中 `geo-auto-update` 为 `true`，`geo-update-interval` 为 `24`。
 8. 当前 VLESS + REALITY 节点保留订阅的 `flow`、`servername` 和 `reality-opts`；缺少指纹时为 `client-fingerprint: chrome`。最终配置没有 `global-client-fingerprint`。
 
 本地脚本回归验证命令：`node --test tests/flclash-override.test.js`。这些测试验证配置生成和参数保留，不代表 Windows 客户端实际连接或 DNS/WebRTC 泄漏测试已通过。
 
-2026-11-04 本机升级核对：当前订阅绑定的脚本与仓库脚本一致，19 项回归测试全部通过；客户端保存的 DNS 劫持值为 `any:53`，排除路由地址为空，DNS 覆写字段集合为空，追加系统 DNS 关闭，生成配置符合上述关键项。分别向 `127.0.0.1:1053` 和 `223.5.5.5:53` 发送同一 Google 域名的 UDP DNS 查询，均返回相同的 Fake-IP，验证了当时所测 UDP 53 路径的 DNS 接管；这不代表浏览器 DoH、TCP DNS 或完整 DNS/WebRTC 泄漏测试已通过。
-
-配置行为参考：[FlClash v0.9.3 配置生成逻辑](https://github.com/chen08209/FlClash/blob/v0.9.3/lib/common/task.dart)、[TUN 默认值及覆写模型](https://github.com/chen08209/FlClash/blob/v0.9.3/lib/models/clash_config.dart)、[Mihomo TUN 文档](https://wiki.metacubex.one/config/inbound/tun/)。
+配置行为参考 [FlClash v0.9.6 发布说明](https://github.com/concord-net/FlClash/releases/tag/v0.9.6) 和 [Concord 兼容性说明](https://github.com/concord-net/concord/blob/main/docs/compatibility.md)。
 
 脚本默认阻断常见 STUN/TURN UDP 端口，但不阻断 UDP 443/QUIC。若节点不支持 UDP、出现 HTTP/3 反复失败，可将脚本顶部 `STRICT_BLOCK_QUIC` 改为 `true` 后再测试。

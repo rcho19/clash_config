@@ -2,7 +2,7 @@
 //
 // FlClash 会在本脚本执行后再次写入端口、运行模式、IPv6、TUN 基础参数、
 // GeoData URL、自动更新开关/间隔和 store-selected 等客户端设置。
-// 本脚本面向 FlClash v0.8.99；Geo 自动更新请在“资源 → Geo 选项”中设置。
+// FlClash v0.9.6 / Concord。Geo 自动更新请在“资源 → Geo 选项”中设置。
 
 // 自定义域名只填写纯域名，不要包含协议、路径或通配符。
 const USER_DIRECT_DOMAINS = [];
@@ -40,15 +40,6 @@ const GOOGLE_DOMAINS = [
   "ggpht.com",
   "googleusercontent.com",
   "googlevideo.com"
-];
-
-const MICROSOFT_DOMAINS = [
-  "microsoft.com",
-  "microsoftonline.com",
-  "live.com",
-  "xboxlive.com",
-  "bing.com",
-  "bingapis.com"
 ];
 
 const AI_DOMAINS = [
@@ -141,7 +132,8 @@ const normalizeDomains = (domains = []) =>
 const getProxyNames = (config) =>
   unique(
     (Array.isArray(config.proxies) ? config.proxies : [])
-      .map((proxy) => proxy && proxy.name)
+      .filter((proxy) => proxy && !["direct", "reject", "pass"].includes(String(proxy.type).toLowerCase()))
+      .map((proxy) => proxy.name)
       .filter((name) => name && !["DIRECT", "REJECT", "REJECT-DROP", "PASS"].includes(name))
   );
 
@@ -221,113 +213,56 @@ const removeRedundantGroups = (config) => {
   if (hadProxyGroups || removedNames.size > 0) {
     config["proxy-groups"] = groups;
   }
-
-  return removedNames;
 };
 
-const getRuleTargetIndex = (parts) => {
-  if (!parts.length) return -1;
-  const lastIndex = parts.length - 1;
-  return String(parts[lastIndex]).trim().toLowerCase() === "no-resolve"
-    ? lastIndex - 1
-    : lastIndex;
-};
-
-const isUnsafeDirectWebRtcRule = (rule) => {
-  const normalized = String(rule || "").replace(/\s+/g, "");
-  if (!/,DIRECT(?:,|$)/i.test(normalized)) return false;
-
-  return (
-    /NETWORK,UDP/i.test(normalized) ||
-    /DST-PORT,(?:3478|5349|19302)(?:,|$)/i.test(normalized) ||
-    /(?:^|[,./_-])(?:STUN|TURN)(?:[,./_-]|$)/i.test(normalized)
-  );
-};
-
-// 保留订阅的安全非 MATCH 规则；旧版只保留 DIRECT，会静默丢弃 RULE-SET、REJECT、
-// PROCESS-NAME 等订阅规则。已删除的 AI/MEDIA 组规则改投到实际代理出口，
-// 订阅中可能绕过 TUN 的 UDP/STUN 直连规则则不继承。
-const getPreservedSubscriptionRules = (config, removedNames = new Set(), proxyTarget) => {
-  const removedGroupNames = new Set(
-    [...REDUNDANT_GROUP_NAMES, ...removedNames].map((name) => String(name).trim().toUpperCase())
+// 出口由脚本统一决定，只继承拒绝规则，避免订阅按进程、端口或规则集绕过分流。
+const getRejectRules = (config) =>
+  (Array.isArray(config.rules) ? config.rules : []).filter(
+    (rule) => typeof rule === "string" && !/^\s*(MATCH|FINAL|SUB-RULE)\s*,/i.test(rule) &&
+      /,\s*REJECT(?:-DROP)?\s*(?:,\s*no-resolve\s*)?$/i.test(rule)
   );
 
-  return (Array.isArray(config.rules) ? config.rules : [])
-    .map((rule) => String(rule || "").trim())
-    .filter(
-      (rule) =>
-        rule &&
-        !rule.startsWith("#") &&
-        !/^MATCH\s*,/i.test(rule) &&
-        !isUnsafeDirectWebRtcRule(rule)
-    )
-    .map((rule) => {
-      const parts = rule.split(",");
-      const targetIndex = getRuleTargetIndex(parts);
-      if (targetIndex > 0 && removedGroupNames.has(String(parts[targetIndex]).trim().toUpperCase())) {
-        parts[targetIndex] = proxyTarget;
-        return parts.join(",");
-      }
-      return rule;
-    });
-};
-
-const findAvailableGroupName = (config, baseName = "PROXY", additionalReservedNames = []) => {
+const findAvailableGroupName = (config, baseName = "PROXY") => {
   const reservedNames = new Set([
     ...getProxyNames(config),
-    ...Object.keys(getProxyProviders(config)),
-    ...getProxyGroups(config).map((group) => group.name),
-    ...additionalReservedNames
+    ...Object.keys(getProxyProviders(config))
   ]);
-
   if (!reservedNames.has(baseName)) return baseName;
-
   const fallbackName = `FLCLASH-${baseName}`;
-  if (!reservedNames.has(fallbackName)) return fallbackName;
-
+  let name = fallbackName;
   let index = 2;
-  while (reservedNames.has(`${fallbackName}-${index}`)) index += 1;
-  return `${fallbackName}-${index}`;
+  while (reservedNames.has(name)) name = `${fallbackName}-${index++}`;
+  return name;
 };
 
 // 保留订阅节点的原始顺序，不根据节点名称、地区或协议猜测优先级。
 const ensureProxyTarget = (config) => {
   const groups = getProxyGroups(config);
-  const existingProxyGroup = groups.find((group) => group.name === "PROXY");
-  if (existingProxyGroup && hasUsableGroupSource(existingProxyGroup)) return "PROXY";
-
   const proxyNames = getProxyNames(config);
   const providerNames = Object.keys(getProxyProviders(config));
-  const fallbackGroup = groups.find(
-    (group) => group.name !== "GLOBAL" && group.name !== "PROXY" && hasUsableGroupSource(group)
-  );
+  if (!proxyNames.length && !providerNames.length) return null;
 
-  if (!proxyNames.length && !providerNames.length && !fallbackGroup) return null;
-
-  const fallbackReferences =
-    !proxyNames.length && !providerNames.length && fallbackGroup && Array.isArray(fallbackGroup.proxies)
-      ? fallbackGroup.proxies
-      : [];
-  const groupName = findAvailableGroupName(config, "PROXY", fallbackReferences);
-  const group = {
-    name: groupName,
-    type: "select"
-  };
-
-  if (proxyNames.length) {
+  const groupName = findAvailableGroupName(config);
+  const existing = groups.find((group) => group.name === groupName);
+  const group = existing || { name: groupName, type: "select" };
+  // 只允许真实节点和 Provider，避免嵌套组、空组回退或旧选择指向 DIRECT。
+  delete group["empty-fallback"];
+  if (group["include-all"] === true || group["include-all-proxies"] === true) {
     group.proxies = proxyNames;
-  } else if (fallbackGroup) {
-    group.proxies = [fallbackGroup.name];
+    if (group["include-all"] === true) group.use = providerNames;
+    delete group["include-all"];
+    delete group["include-all-proxies"];
+  } else if (Array.isArray(group.proxies)) {
+    group.proxies = getGroupProxyNames(group).filter((name) => proxyNames.includes(name));
   }
-
-  if (providerNames.length) {
-    group.use = providerNames;
+  if (Array.isArray(group.use)) {
+    group.use = getGroupProviderNames(group).filter((name) => providerNames.includes(name));
   }
-
-  config["proxy-groups"] = [
-    group,
-    ...groups.filter((existingGroup) => existingGroup.name !== "PROXY")
-  ];
+  if (!hasUsableGroupSource(group)) {
+    if (proxyNames.length) group.proxies = proxyNames;
+    if (providerNames.length) group.use = providerNames;
+  }
+  if (!existing) config["proxy-groups"] = [group, ...groups];
   return groupName;
 };
 
@@ -346,7 +281,8 @@ const ensureGlobalTarget = (config, proxyTarget) => {
         "include-all",
         "include-all-proxies",
         "include-all-providers",
-        "strategy"
+        "strategy",
+        "empty-fallback"
       ])
     : {};
   const globalGroup = {
@@ -366,11 +302,6 @@ const ensureGlobalTarget = (config, proxyTarget) => {
   ];
 };
 
-const applyGeoData = (config) => {
-  config["geodata-mode"] = true;
-  // geox-url、geo-auto-update 和 geo-update-interval 最终由 FlClash 客户端设置决定。
-  // 不在脚本中设置更新开关/间隔，避免误以为它们可以覆盖资源页中的设置。
-};
 
 const applyProfile = (config) => {
   const profile = isPlainObject(config.profile) ? config.profile : {};
@@ -398,22 +329,18 @@ const applyProxyDefaults = (config) => {
     }
   });
 
-  // v0.8.99 对应内核已移除全局指纹字段，Provider 需在节点展开时补节点级字段。
-  // 条件赋值只处理未声明指纹的 TLS 节点；先执行订阅原有表达式，再补默认值。
-  // 3x-ui 内联节点不会进入 Provider 分支，其 REALITY/flow 等协议参数保持原值。
   delete config["global-client-fingerprint"];
+  // Concord 遇到 override-expr 会停用整个 Provider。只移除旧脚本自己的表达式，
+  // 不擅自跳过订阅方的安全或连接参数变换。
   const fingerprintDefault =
     '(select(has("client-fingerprint") == false and (.type == "trojan" or .type == "anytls" or ((.type == "vmess" or .type == "vless") and (.tls == true or (.["reality-opts"] | type) == "!!map")))) | .["client-fingerprint"]) = "chrome"';
   Object.values(getProxyProviders(config)).forEach((provider) => {
-    if (!isPlainObject(provider)) return;
-    const override = isPlainObject(provider.override) ? provider.override : {};
-    const expressions = Array.isArray(override["override-expr"]) ? override["override-expr"] : [];
-    provider.override = {
-      ...override,
-      "override-expr": expressions.includes(fingerprintDefault)
-        ? expressions
-        : [...expressions, fingerprintDefault]
-    };
+    const override = provider && provider.override;
+    if (!isPlainObject(override) || !Array.isArray(override["override-expr"])) return;
+    const remaining = override["override-expr"].filter((expr) => expr !== fingerprintDefault);
+    if (remaining.length) override["override-expr"] = remaining;
+    else delete override["override-expr"];
+    if (!Object.keys(override).length) delete provider.override;
   });
 };
 
@@ -454,7 +381,7 @@ const applyTun = (config) => {
     "strict-route": true
   };
 
-  // enable、stack、auto-route、route-address 与 dns-hijack 最终由 FlClash 设置决定。
+  // enable、auto-route、route-address 与 dns-hijack 最终由 FlClash 设置决定。
   // 不在这里声明 route-exclude-address，避免局域网地址直接绕过 TUN。
 };
 
@@ -467,57 +394,23 @@ const applyDns = (config, proxyTarget, directDomains, proxyDomains) => {
     `https://1.1.1.1/dns-query#${proxyTarget}`,
     `https://8.8.8.8/dns-query#${proxyTarget}`
   ];
-  const directGeoRules = [
-    "geosite:private",
-    "geosite:cn",
-    "geosite:synology",
-    "geosite:category-game-platforms-download@cn",
-    "geosite:category-ntp",
-    "geosite:connectivity-check"
-  ];
-  const foreignGeoRules = [
-    "geosite:category-ai-!cn",
-    "geosite:google",
-    "geosite:microsoft",
-    "geosite:telegram",
-    "geosite:gfw"
-  ];
-  const connectivityDomains = ["msftconnecttest.com", "msftncsi.com"];
   const existingDns = isPlainObject(config.dns) ? config.dns : {};
-  const existingPolicy = isPlainObject(existingDns["nameserver-policy"])
-    ? existingDns["nameserver-policy"]
-    : {};
   const existingFakeIpFilter = Array.isArray(existingDns["fake-ip-filter"])
     ? existingDns["fake-ip-filter"].filter((item) => !/^\+?\.?(?:stun|turn)/i.test(String(item)))
     : [];
-  // 不继承 system://，避免订阅的未知策略把 DNS 查询送回系统解析器。
-  // 该策略若只剩 system://，改用经 PROXY 的境外 DoH；明确的 DIRECT DoH 仍保留。
+  // 与路由共享分类。未收录域名经代理解析，防止订阅中的通配策略改用直连。
   const nameserverPolicy = {};
-  Object.entries(existingPolicy).forEach(([key, value]) => {
-    const values = Array.isArray(value) ? value : [value];
-    const sanitizedValues = values.filter((item) => String(item || "").trim() !== "system://");
-    const sanitizedValue = sanitizedValues.length
-      ? Array.isArray(value)
-        ? sanitizedValues
-        : sanitizedValues[0]
-      : foreignDns;
-    nameserverPolicy[key] = sanitizedValue;
-  });
-
-  connectivityDomains.forEach((domain) => {
-    nameserverPolicy[`+.${domain}`] = chinaDns;
-  });
   directDomains.forEach((domain) => {
     nameserverPolicy[`+.${domain}`] = chinaDns;
-  });
-  directGeoRules.forEach((rule) => {
-    nameserverPolicy[rule] = chinaDns;
   });
   proxyDomains.forEach((domain) => {
     nameserverPolicy[`+.${domain}`] = foreignDns;
   });
-  foreignGeoRules.forEach((rule) => {
-    nameserverPolicy[rule] = foreignDns;
+  DIRECT_SITES.forEach((site) => {
+    nameserverPolicy[`geosite:${site}`] = chinaDns;
+  });
+  PROXY_SITES.forEach((site) => {
+    nameserverPolicy[`geosite:${site}`] = foreignDns;
   });
 
   const preservedDns = omitKeys(existingDns, [
@@ -538,7 +431,7 @@ const applyDns = (config, proxyTarget, directDomains, proxyDomains) => {
     ...preservedDns,
     enable: true,
     ipv6: false,
-    "cache-algorithm": "arc",
+    "append-system": false,
     "prefer-h3": false,
     "use-hosts": true,
     "use-system-hosts": false,
@@ -552,8 +445,6 @@ const applyDns = (config, proxyTarget, directDomains, proxyDomains) => {
       "*.local",
       "localhost",
       "localhost.ptlogin2.qq.com",
-      "+.msftconnecttest.com",
-      "+.msftncsi.com",
       "time.*.com",
       "time.*.gov",
       "time.*.edu.cn",
@@ -596,25 +487,17 @@ const buildNetworkBlockRules = () => [
     : [])
 ];
 
-const applyRules = (
-  config,
-  proxyTarget,
-  directDomains,
-  proxyDomains,
-  removedGroupNames = new Set()
-) => {
-  const preservedSubscriptionRules = getPreservedSubscriptionRules(
-    config,
-    removedGroupNames,
-    proxyTarget
-  );
+// 微软国内下载和搜索子域由 cn 优先识别，避免整个父域强制代理。
+const DIRECT_SITES = ["private", "kugou", "category-game-platforms-download@cn", "cn"];
+const PROXY_SITES = ["category-ai-!cn", "telegram", "google", "microsoft", "gfw", "geolocation-!cn"];
 
+const applyRules = (config, proxyTarget, directDomains, proxyDomains) => {
   config.rules = unique([
     "GEOSITE,category-ads-all,REJECT",
+    ...buildNetworkBlockRules(),
     ...directDomains.map((domain) => `DOMAIN-SUFFIX,${domain},DIRECT`),
     ...proxyDomains.map((domain) => `DOMAIN-SUFFIX,${domain},${proxyTarget}`),
-
-    "GEOSITE,private,DIRECT",
+    ...DIRECT_SITES.map((site) => `GEOSITE,${site},DIRECT`),
     "GEOIP,private,DIRECT,no-resolve",
     "DOMAIN-SUFFIX,local,DIRECT",
     "DOMAIN-SUFFIX,lan,DIRECT",
@@ -623,34 +506,26 @@ const applyRules = (
     "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
     "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
     "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
-    "DOMAIN-SUFFIX,msftconnecttest.com,DIRECT",
-    "DOMAIN-SUFFIX,msftncsi.com,DIRECT",
-    "GEOSITE,connectivity-check,DIRECT",
-
-    ...buildNetworkBlockRules(),
-
-    `GEOSITE,category-ai-!cn,${proxyTarget}`,
-    `GEOSITE,telegram,${proxyTarget}`,
-    `GEOSITE,google,${proxyTarget}`,
-    `GEOSITE,microsoft,${proxyTarget}`,
-    `GEOSITE,gfw,${proxyTarget}`,
-
-    "GEOSITE,synology,DIRECT",
-    "GEOSITE,category-game-platforms-download@cn,DIRECT",
-    "GEOSITE,cn,DIRECT",
-    "GEOIP,CN,DIRECT,no-resolve",
-    ...preservedSubscriptionRules,
+    ...PROXY_SITES.map((site) => `GEOSITE,${site},${proxyTarget}`),
+    ...getRejectRules(config),
+    // Fake-IP 下未分类域名通常没有真实目标 IP，允许解析后再判断大陆归属。
+    "GEOIP,CN,DIRECT",
     `MATCH,${proxyTarget}`
   ]);
 };
 
 function main(input) {
   const config = isPlainObject(input) ? input : {};
-  const removedGroupNames = removeRedundantGroups(config);
+  removeRedundantGroups(config);
   const proxyTarget = ensureProxyTarget(config);
 
-  // 没有节点、Provider 或可复用策略组时，无法构造合法的代理规则，保持原配置不动。
-  if (!proxyTarget) return config;
+  // 仅有策略组时无法验证实际出口，不能把未知组当成代理节点。
+  if (!proxyTarget) {
+    if (getProxyGroups(config).length || (Array.isArray(config.proxies) && config.proxies.length)) {
+      throw new Error("没有可用的代理节点或 Provider，请检查订阅");
+    }
+    return config;
+  }
 
   ensureGlobalTarget(config, proxyTarget);
 
@@ -659,20 +534,19 @@ function main(input) {
     ...USER_PROXY_DOMAINS,
     ...LEAK_CHECK_DOMAINS,
     ...GOOGLE_DOMAINS,
-    ...MICROSOFT_DOMAINS,
     ...AI_DOMAINS,
     ...MEDIA_DOMAINS,
     ...SOCIAL_DOMAINS,
     ...OTHER_PROXY_DOMAINS
   ]).filter((domain) => !directDomains.includes(domain));
 
-  applyGeoData(config);
+  delete config["geodata-mode"];
   applyProfile(config);
   applyProxyDefaults(config);
   applySniffer(config);
   applyTun(config);
   applyDns(config, proxyTarget, directDomains, proxyDomains);
-  applyRules(config, proxyTarget, directDomains, proxyDomains, removedGroupNames);
+  applyRules(config, proxyTarget, directDomains, proxyDomains);
 
   return config;
 }

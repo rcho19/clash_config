@@ -138,14 +138,34 @@ test("provider-only 配置通过 use 构造 PROXY", () => {
   assert.equal(result.rules.at(-1), "MATCH,PROXY");
 });
 
-test("只有其他策略组时以安全的 PROXY 包装复用", () => {
-  const result = applyOverride({
-    "proxy-groups": [{ name: "main", type: "select", proxies: ["node-from-provider"] }]
-  });
+test("仅有直连组时拒绝构造出口", () => {
+  assert.throws(() => applyOverride({
+    "proxy-groups": [{ name: "main", type: "select", proxies: ["DIRECT"] }]
+  }), /没有可用/);
+});
 
-  assertSingleTargetGroup(result["proxy-groups"][0], "PROXY", "main");
-  assertSingleTargetGroup(result["proxy-groups"][1], "GLOBAL", "PROXY");
-  assertSingleTargetGroup(result["proxy-groups"][2], "main", "node-from-provider");
+test("PROXY 排除嵌套直连、直连别名和空组回退", () => {
+  const result = applyOverride({
+    proxies: [{ name: "node", type: "vless" }, { name: "local", type: "direct" }],
+    "proxy-groups": [
+      { name: "PROXY", type: "select", proxies: ["DIRECT", "local", "nested", "node"], "empty-fallback": "DIRECT" },
+      { name: "nested", type: "select", proxies: ["DIRECT"] }
+    ]
+  });
+  assertSingleTargetGroup(result["proxy-groups"][0], "PROXY", "node");
+  assert.equal("empty-fallback" in result["proxy-groups"][0], false);
+});
+
+test("include-all 不重新引入直连节点，仍包含 Provider", () => {
+  const result = applyOverride({
+    proxies: [{ name: "node", type: "vless" }, { name: "local", type: "direct" }],
+    "proxy-providers": { extra: { type: "file", path: "./extra.yaml" } },
+    "proxy-groups": [{ name: "PROXY", type: "select", "include-all": true }]
+  });
+  assert.deepEqual(result["proxy-groups"][0], {
+    name: "PROXY", type: "select", proxies: ["node"], use: ["extra"]
+  });
+  assert.deepEqual(applyOverride(result), result);
 });
 
 test("显式 GLOBAL 预留 PROXY 引用时补建同名组并固定跟随出口", () => {
@@ -172,6 +192,7 @@ test("PROXY 名称冲突时生成独立组名并同步 DNS 与规则", () => {
   assertSingleTargetGroup(result["proxy-groups"][1], "GLOBAL", "FLCLASH-PROXY");
   assert.equal(result.dns.nameserver[0], "https://1.1.1.1/dns-query#FLCLASH-PROXY");
   assert.equal(result.rules.at(-1), "MATCH,FLCLASH-PROXY");
+  assert.deepEqual(applyOverride(result), result);
 });
 
 test("无可用代理出口时保持原配置不动", () => {
@@ -184,6 +205,7 @@ test("DNS 配置移除旧上游、清理 system:// 并收紧监听", () => {
     proxies: [{ name: "LAX", type: "vless" }],
     dns: {
       listen: "0.0.0.0:1053",
+      "append-system": true,
       fallback: ["system://"],
       "fallback-filter": { geoip: true },
       rules: ["legacy"],
@@ -203,11 +225,10 @@ test("DNS 配置移除旧上游、清理 system:// 并收紧监听", () => {
   assert.equal(result.dns["direct-nameserver-follow-policy"], false);
   assert.equal(result.dns["fake-ip-filter"].includes("+.custom.example"), true);
   assert.equal(result.dns["fake-ip-filter"].includes("+.stun.example"), false);
-  assert.deepEqual(result.dns["nameserver-policy"]["+.custom.example"], [
-    "https://custom.example/dns-query#DIRECT"
-  ]);
+  assert.equal(result.dns["append-system"], false);
+  assert.equal("+.custom.example" in result.dns["nameserver-policy"], false);
   assert.deepEqual(result.dns["nameserver-policy"]["+.google.com"], result.dns.nameserver);
-  assert.deepEqual(result.dns["nameserver-policy"]["+.legacy.example"], result.dns.nameserver);
+  assert.equal("+.legacy.example" in result.dns["nameserver-policy"], false);
 });
 
 test("节点级 TLS 指纹保留显式值并清理已移除的全局字段", () => {
@@ -228,7 +249,7 @@ test("节点级 TLS 指纹保留显式值并清理已移除的全局字段", () 
   assert.equal(result.proxies[3]["client-fingerprint"], undefined);
 });
 
-test("Provider 展开时补节点指纹，保留既有覆写及执行顺序", () => {
+test("不注入 Provider 表达式，订阅自有表达式保留原状", () => {
   const existingExpressions = ['.["client-fingerprint"] = "firefox"', '.name += "x"', '.name += "x"'];
   const result = applyOverride({
     "global-client-fingerprint": "chrome",
@@ -247,11 +268,21 @@ test("Provider 展开时补节点指纹，保留既有覆写及执行顺序", ()
   assert.equal(primary.url, "https://example.com/sub");
   assert.equal(primary.override.udp, true);
   assert.equal(primary.override["additional-prefix"], "test-");
-  assert.deepEqual(primary.override["override-expr"].slice(0, 3), existingExpressions);
-  const defaults = result["proxy-providers"].backup.override["override-expr"];
-  assert.equal(defaults.length, 1);
-  assert.deepEqual(primary.override["override-expr"].slice(3), defaults);
+  assert.deepEqual(primary.override["override-expr"], existingExpressions);
+  assert.equal("override" in result["proxy-providers"].backup, false);
   assert.deepEqual(applyOverride(result), result);
+});
+
+test("迁移旧版脚本生成的 Provider 表达式，保留其他覆写", () => {
+  const legacy = overrideSource.match(/const fingerprintDefault =\s*'([^']+)'/)[1];
+  const result = applyOverride({
+    "proxy-providers": {
+      primary: { type: "file", override: { udp: true, "override-expr": [legacy] } },
+      backup: { type: "file", override: { "override-expr": [legacy] } }
+    }
+  });
+  assert.deepEqual(result["proxy-providers"].primary.override, { udp: true });
+  assert.equal("override" in result["proxy-providers"].backup, false);
 });
 
 test("3x-ui VLESS REALITY 节点只补缺失指纹，完整保留连接参数", () => {
@@ -279,10 +310,10 @@ test("3x-ui VLESS REALITY 节点只补缺失指纹，完整保留连接参数", 
   assert.equal("global-client-fingerprint" in result, false);
 });
 
-test("Geo 使用 dat，更新开关和间隔交给客户端且保留订阅原值", () => {
-  const config = { proxies: [{ name: "fixture", type: "vless", tls: true }] };
+test("清理 geodata-mode，更新设置由客户端管理", () => {
+  const config = { proxies: [{ name: "fixture", type: "vless", tls: true }], "geodata-mode": true };
   const result = applyOverride(config);
-  assert.equal(result["geodata-mode"], true);
+  assert.equal("geodata-mode" in result, false);
   assert.equal("geo-auto-update" in result, false);
   assert.equal("geo-update-interval" in result, false);
   assert.equal("geox-url" in result, false);
@@ -298,57 +329,55 @@ test("Geo 使用 dat，更新开关和间隔交给客户端且保留订阅原值
   assert.deepEqual(inherited["geox-url"], { geoip: "https://example.com/geoip.dat" });
 });
 
-test("规则覆盖 Google/Microsoft/连通性且不使用宽泛 STUN 关键词", () => {
-  const result = applyOverride({
+test("酷狗按服务域名直连，不放行整个进程", () => {
+  const { rules, dns } = applyOverride({
     proxies: [{ name: "LAX", type: "vless" }],
-    rules: ["DOMAIN-SUFFIX,intranet.example,DIRECT", "MATCH,DIRECT"]
+    rules: ["PROCESS-NAME,KuGou.exe,PROXY", "PROCESS-NAME,KGService.exe,DIRECT"]
   });
-
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,antigravity.google,PROXY"), true);
-  assert.equal(result.rules.includes("GEOSITE,google,PROXY"), true);
-  assert.equal(result.rules.includes("GEOSITE,microsoft,PROXY"), true);
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,msftconnecttest.com,DIRECT"), true);
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,intranet.example,DIRECT"), true);
-  assert.equal(result.rules.some((rule) => /^DOMAIN-KEYWORD,(?:stun|turn),/i.test(rule)), false);
-  assert.equal(result.rules.includes("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"), true);
-  assert.equal(new Set(result.rules).size, result.rules.length);
+  assert.ok(rules.indexOf("GEOSITE,kugou,DIRECT") > rules.indexOf("GEOSITE,category-ads-all,REJECT"));
+  assert.ok(rules.indexOf("GEOSITE,kugou,DIRECT") < rules.indexOf("GEOSITE,geolocation-!cn,PROXY"));
+  assert.equal(rules.some((rule) => rule.includes("PROCESS-NAME")), false);
+  assert.deepEqual(dns["nameserver-policy"]["geosite:kugou"], dns["direct-nameserver"]);
 });
 
-test("保留订阅非 MATCH 规则，并将已移除组的规则改投实际出口", () => {
-  const result = applyOverride({
-    proxies: [{ name: "LAX", type: "vless" }],
-    "proxy-groups": [{ name: "AI", type: "select", proxies: ["LAX"] }],
-    rules: [
-      "RULE-SET,ads,REJECT",
-      "PROCESS-NAME,private-app,DIRECT",
-      "DOMAIN-SUFFIX,legacy-ai.example,AI",
-      "NETWORK,UDP,DIRECT",
-      "DOMAIN-SUFFIX,stun.example,DIRECT",
-      "DOMAIN-SUFFIX,normal.example,DIRECT",
-      "MATCH,DIRECT"
-    ]
-  });
-
-  assert.equal(result.rules.includes("RULE-SET,ads,REJECT"), true);
-  assert.equal(result.rules.includes("PROCESS-NAME,private-app,DIRECT"), true);
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,legacy-ai.example,PROXY"), true);
-  assert.equal(result.rules.includes("NETWORK,UDP,DIRECT"), false);
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,stun.example,DIRECT"), false);
-  assert.equal(result.rules.includes("DOMAIN-SUFFIX,normal.example,DIRECT"), true);
-  assert.equal(result.rules.some((rule) => /^MATCH\s*,DIRECT$/i.test(rule)), false);
-  assert.equal(result.rules.at(-1), "MATCH,PROXY");
+test("境外分类优先于 IP 兜底，未分类域名可解析后匹配大陆 IP", () => {
+  const { rules, dns } = applyOverride({ proxies: [{ name: "LAX", type: "vless" }] });
+  assert.deepEqual(rules.slice(-2), ["GEOIP,CN,DIRECT", "MATCH,PROXY"]);
+  assert.equal(rules.includes("GEOIP,CN,DIRECT,no-resolve"), false);
+  for (const site of ["google", "microsoft", "geolocation-!cn", "category-ai-!cn"]) {
+    assert.ok(rules.includes("GEOSITE," + site + ",PROXY"));
+    assert.deepEqual(dns["nameserver-policy"]["geosite:" + site], dns.nameserver);
+  }
+  assert.ok(rules.includes("GEOSITE,cn,DIRECT"));
+  assert.deepEqual(dns["nameserver-policy"]["geosite:cn"], dns["direct-nameserver"]);
+  assert.equal(rules.some((rule) => /msftconnecttest|connectivity-check|synology/.test(rule)), false);
+  assert.ok(rules.includes("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"));
+  assert.equal(new Set(rules).size, rules.length);
 });
 
-test("内置 AI 代理规则优先于订阅中的同域名直连规则", () => {
+test("微软大陆子域优先使用 CN 分类，保留 Copilot 显式代理", () => {
+  const { rules, dns } = applyOverride({ proxies: [{ name: "LAX", type: "vless" }] });
+  assert.ok(rules.indexOf("GEOSITE,cn,DIRECT") < rules.indexOf("GEOSITE,microsoft,PROXY"));
+  assert.ok(rules.includes("DOMAIN-SUFFIX,copilot.microsoft.com,PROXY"));
+  for (const parent of ["microsoft.com", "bing.com", "live.com"]) {
+    assert.equal(rules.includes("DOMAIN-SUFFIX," + parent + ",PROXY"), false);
+    assert.equal("+." + parent in dns["nameserver-policy"], false);
+  }
+});
+
+test("订阅不能通过进程、规则集、域名或兜底改写出口，保留拒绝规则", () => {
+  const bypass = [
+    "RULE-SET,untrusted,DIRECT", "PROCESS-NAME,private-app,DIRECT",
+    "DOMAIN-SUFFIX,google.com,DIRECT", "DOMAIN-SUFFIX,baidu.com,PROXY",
+    "NETWORK,UDP,DIRECT", "MATCH,DIRECT"
+  ];
   const result = applyOverride({
     proxies: [{ name: "LAX", type: "vless" }],
-    rules: ["DOMAIN-SUFFIX,google.com,DIRECT", "MATCH,DIRECT"]
+    rules: ["RULE-SET,ads,REJECT", ...bypass]
   });
-
-  const proxyIndex = result.rules.indexOf("DOMAIN-SUFFIX,google.com,PROXY");
-  const directIndex = result.rules.indexOf("DOMAIN-SUFFIX,google.com,DIRECT");
-  assert.ok(proxyIndex > -1);
-  assert.ok(directIndex > proxyIndex);
+  assert.ok(result.rules.includes("RULE-SET,ads,REJECT"));
+  assert.ok(result.rules.includes("DOMAIN-SUFFIX,google.com,PROXY"));
+  for (const rule of bypass) assert.equal(result.rules.includes(rule), false);
 });
 
 test("自定义直连子域优先于预置代理父域", () => {
